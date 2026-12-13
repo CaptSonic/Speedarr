@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'silo-preview.*'
+    branches:
+      - 'release/silo-preview'
 
 jobs:
   publish:
@@ -15,13 +17,16 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/captsonic/speedarr
+      IMAGE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'silo-preview.1' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - uses: docker/setup-qemu-action@v4
+        if: github.ref_type == 'tag'
       - uses: docker/setup-buildx-action@v4
+        if: github.ref_type == 'tag'
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -29,6 +34,7 @@ jobs:
           password: ${{ github.token }}
 
       - name: Build and publish the versioned image
+        if: github.ref_type == 'tag'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -44,9 +50,19 @@ jobs:
 
       - name: Smoke-test the image pulled from GHCR
         run: |
-          docker pull "$IMAGE:$GITHUB_REF_NAME"
-          docker run -d --name smoke -p 127.0.0.1:9494:9494 "$IMAGE:$GITHUB_REF_NAME"
+          docker pull "$IMAGE:$IMAGE_TAG"
+          docker run -d --name smoke -p 127.0.0.1:9494:9494 "$IMAGE:$IMAGE_TAG"
           trap 'docker logs smoke; docker rm -f smoke' EXIT
-          health=$(curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:9494/api/status/health)
-          jq -e --arg version "$GITHUB_REF_NAME" '.version == $version' <<< "$health"
-          curl --fail --silent --show-error --output /dev/null http://127.0.0.1:9494/
+          health=""
+          for attempt in $(seq 1 30); do
+            if health=$(curl --fail --silent --show-error --max-time 2 http://127.0.0.1:9494/api/status/health); then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$health" ]; then
+            echo '::error::Speedarr did not become ready in time'
+            exit 1
+          fi
+          jq -e --arg version "$IMAGE_TAG" '.version == $version' <<< "$health"
+          curl --fail --silent --show-error --max-time 5 --output /dev/null http://127.0.0.1:9494/
